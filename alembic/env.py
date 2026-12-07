@@ -6,14 +6,37 @@ from sqlalchemy import engine_from_config, pool
 
 from app.core.db import Base, DATABASE_URL
 import app.models  # Registers all SQLAlchemy models
+import os
 
 # Alembic configuration
 config = context.config
 
 # Use the same MySQL connection as FastAPI
+
+# Use the development database by default.
+migration_url = DATABASE_URL
+
+# Allow an explicit, restricted test database target.
+target_db = os.getenv("SNIP_ALEMBIC_DATABASE")
+
+if target_db is not None:
+    if target_db != "snip_url_test":
+        raise RuntimeError(
+            "Only snip_url_test is permitted as an override"
+        )
+
+    if DATABASE_URL.database != "snip_url":
+        raise RuntimeError(
+            "Unexpected source database configuration"
+        )
+
+    migration_url = DATABASE_URL.set(
+        database="snip_url_test"
+    )
+
 config.set_main_option(
     "sqlalchemy.url",
-    DATABASE_URL.render_as_string(
+    migration_url.render_as_string(
         hide_password=False
     ).replace("%", "%%"),
 )
