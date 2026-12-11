@@ -1,5 +1,5 @@
 
-from datetime import timezone
+from datetime import datetime, timezone
 from typing import Annotated
 
 from fastapi import (
@@ -9,22 +9,39 @@ from fastapi import (
     Request,
     status,
 )
+from fastapi.responses import RedirectResponse
+
+from redis.exceptions import RedisError
+
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.auth.dependencies import get_current_client
 from app.core.db import get_db
+from app.core.redis import redis_client
 from app.models import ApiClient, Link
 from app.schemas.link import LinkCreate, LinkResponse
 from app.utils.base62 import generate_short_code
 
+
+# ---------------------------------------------------------
+# API ROUTERS
+# ---------------------------------------------------------
 
 router = APIRouter(
     prefix="/api/links",
     tags=["Links"],
 )
 
+redirect_router = APIRouter(
+    tags=["Redirect"],
+)
+
+
+# ---------------------------------------------------------
+# POST /api/links — Create a short URL
+# ---------------------------------------------------------
 
 @router.post(
     "",
@@ -113,4 +130,73 @@ def create_link(
         short_url=short_url,
         expires_at=link.expires_at,
         created_at=link.created_at,
+    )
+
+
+# ---------------------------------------------------------
+# GET /{code} — Redirect using Redis Cache-Aside lookup
+# ---------------------------------------------------------
+
+@redirect_router.get("/{code}")
+def redirect_to_original_url(
+    code: str,
+    db: Annotated[Session, Depends(get_db)],
+):
+    """
+    Redirect valid short URLs using Redis cache lookup.
+
+    1. Check Redis first.
+    2. Query MySQL on cache miss.
+    3. Return 404 for unknown URLs.
+    4. Return 410 for expired URLs.
+    5. Fall back to MySQL if Redis is unavailable.
+    """
+
+    # STEP 1: Check Redis cache.
+    cached_url = None
+
+    try:
+        cached_url = redis_client.get(
+            f"link:{code}"
+        )
+
+    except RedisError:
+        # Redis unavailable: continue with MySQL.
+        pass
+
+    # STEP 2: Return cached URL if found.
+    if cached_url is not None:
+        return RedirectResponse(
+            url=cached_url,
+            status_code=status.HTTP_302_FOUND,
+        )
+
+    # STEP 3: Cache miss — query MySQL.
+    link = db.scalar(
+        select(Link).where(Link.code == code)
+    )
+
+    # STEP 4: Return 404 if the code doesn't exist.
+    if link is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Short URL not found",
+        )
+
+    # STEP 5: Check whether the short URL has expired.
+    if link.expires_at is not None:
+        current_time = datetime.now(
+            timezone.utc
+        ).replace(tzinfo=None)
+
+        if link.expires_at <= current_time:
+            raise HTTPException(
+                status_code=status.HTTP_410_GONE,
+                detail="Short URL has expired",
+            )
+
+    # STEP 6: Redirect to the original URL.
+    return RedirectResponse(
+        url=link.long_url,
+        status_code=status.HTTP_302_FOUND,
     )
